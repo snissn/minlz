@@ -52,6 +52,7 @@ type DictEncoder struct {
 	simd     simdEncoder
 	dictSrc  []byte
 	histDict *Dict
+	tabDict  *Dict
 
 	sfTab       *[1 << 13]uint32
 	sfDict      *Dict
@@ -229,16 +230,20 @@ func (enc *DictEncoder) encodeBlockDict(dst, workSrc []byte, dictLen, level int,
 			e.noOverlap, e.budget = true, !simdNoOverlap
 		}
 		e.resetDict(workSrc, dictLen, delta, srcLen>>3)
+		enc.prepareTables(d)
 		enc.parseSuperFastDict(workSrc, dictLen, d)
 	case LevelFastestSIMD:
 		e.fastCode, e.litSave = 4096, 5
 		e.resetDict(workSrc, dictLen, delta, srcLen>>5)
+		enc.prepareTables(d)
 		enc.parseFastestDict(workSrc, dictLen, d)
 	case LevelBalancedSIMD:
 		e.resetDict(workSrc, dictLen, delta, srcLen>>5)
+		enc.prepareTables(d)
 		enc.parseBalancedDict(workSrc, dictLen, d)
 	default:
 		e.resetDict(workSrc, dictLen, 256, 0)
+		enc.prepareTables(d)
 		enc.parseSmallestDict(workSrc, dictLen, d)
 	}
 	if e.nTok > 0 {
@@ -286,6 +291,37 @@ func (e *simdEncoder) resetDict(workSrc []byte, dictLen, deltaDiv, save int) {
 	e.src, e.tail, e.pos, e.chunkPos, e.rep, e.deltaDiv = workSrc, nil, dictLen, dictLen, 1, deltaDiv
 	e.limit = n - max(simdMinSaving, save)
 	e.have = [len(e.have)]bool{}
+	e.dictTables = false
+}
+
+// prepareTables seeds e.cur and e.have from d.tables when d carries pre-trained
+// entropy tables. Steady-state calls with the same *Dict whose previous block
+// only used Mode 1 (simdCurrent) perform zero simdTable copies.
+func (enc *DictEncoder) prepareTables(d *Dict) {
+	e := &enc.simd
+	if d.tables == nil {
+		e.dictTables = false
+		enc.tabDict = nil
+		return
+	}
+	e.dictTables = true
+	if enc.tabDict != d {
+		for k := range dictNumStreams {
+			if d.tables.have[k] {
+				e.cur[k] = d.tables.tab[k]
+			}
+		}
+		e.curDirty = 0
+		enc.tabDict = d
+	} else if e.curDirty != 0 {
+		for k := range dictNumStreams {
+			if e.curDirty&(1<<k) != 0 && d.tables.have[k] {
+				e.cur[k] = d.tables.tab[k]
+			}
+		}
+		e.curDirty = 0
+	}
+	e.have = d.tables.have
 }
 
 // parseSuperFastDict parses workSrc[dictLen:] using the LevelSuperFastSIMD

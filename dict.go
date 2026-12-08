@@ -48,10 +48,6 @@ const (
 	dictKnownFlags    = dictFlagHasTables
 )
 
-// simdDictTables is an opaque placeholder for pre-trained SIMD entropy tables.
-// It is nil when a dictionary only carries prefix content.
-type simdDictTables struct{}
-
 // Dict holds an immutable prefix dictionary (and optional pre-trained SIMD
 // entropy tables) that can be shared safely across concurrent encoders and
 // decoders.
@@ -87,7 +83,9 @@ type BuildDictOptions struct {
 	// When 0, the ID is derived deterministically as uint32(xxh3.Hash(content)).
 	ID uint32
 
-	// TrainTables requests pre-trained SIMD entropy tables (reserved for future use).
+	// TrainTables requests pre-trained SIMD entropy tables (Layer 2).
+	// When true, BuildDict parses the samples against the prefix dictionary
+	// to train shared Pivco Huffman tables embedded in the *Dict.
 	TrainTables bool
 }
 
@@ -174,20 +172,6 @@ func NewDict(b []byte) (*Dict, error) {
 	return newDictWithContent(content, id, tables), nil
 }
 
-// parseDictTables parses the optional pre-trained SIMD tables payload.
-// Reserved for #4; returns ErrCorrupt until table serialization is implemented.
-func parseDictTables(b []byte) (*simdDictTables, int, error) {
-	_ = b
-	return nil, 0, ErrCorrupt
-}
-
-// appendDictTables serializes optional pre-trained SIMD tables onto dst.
-// Reserved for #4; no-op when tables is nil.
-func appendDictTables(dst []byte, tables *simdDictTables) []byte {
-	_ = tables
-	return dst
-}
-
 // Bytes serializes the dictionary into the versioned MZDT binary format
 // accepted by NewDict. Returns nil if d is nil.
 func (d *Dict) Bytes() []byte {
@@ -202,7 +186,7 @@ func (d *Dict) Bytes() []byte {
 	var lenBuf [binary.MaxVarintLen64]byte
 	lenN := binary.PutUvarint(lenBuf[:], uint64(len(d.content)))
 
-	out := make([]byte, 0, dictHeaderSize+lenN+len(d.content))
+	out := make([]byte, 0, dictHeaderSize+lenN+len(d.content)+dictTablesEncodedLen(d.tables))
 	out = append(out, dictMagic...)
 	out = append(out, dictVersion, flags)
 	out = binary.LittleEndian.AppendUint32(out, d.id)
@@ -562,7 +546,11 @@ func BuildDict(samples [][]byte, opts *BuildDictOptions) (*Dict, error) {
 	if id == 0 {
 		id = uint32(xxh3.Hash(finalContent))
 	}
-	return newDictWithContent(finalContent, id, nil), nil
+	d := newDictWithContent(finalContent, id, nil)
+	if opts != nil && opts.TrainTables {
+		d.tables = trainDictTables(samples, d)
+	}
+	return d, nil
 }
 
 // sampleDictWindows deterministically selects evenly spaced contiguous windows
