@@ -32,6 +32,7 @@ type DictDecoder struct {
 	simd     simdDecoder
 	dictBuf  []byte
 	histDict *Dict
+	tabDict  *Dict
 }
 
 // NewDictDecoder returns a reusable DictDecoder.
@@ -109,7 +110,8 @@ func (dec *DictDecoder) Decode(dst, src []byte, d *Dict) ([]byte, error) {
 	race.ReadSlice(block)
 	race.WriteSlice(work[dictLen:])
 
-	ok := dec.simd.decodeDict(work, dictLen, block, nil)
+	dec.prepareTables(d)
+	ok := dec.simd.decodeDict(work, dictLen, block, nil, d.tables)
 	// Never retain caller's input slice across calls.
 	dec.simd.litSec = nil
 	if !ok {
@@ -127,9 +129,40 @@ func (dec *DictDecoder) Decode(dst, src []byte, d *Dict) ([]byte, error) {
 	return dst, nil
 }
 
+// prepareTables seeds s.tab from d.tables with zero SetLengths calls.
+// Steady-state calls with the same *Dict whose previous block only used Mode 1
+// (simdCurrent) perform zero pivco.Table copies.
+func (dec *DictDecoder) prepareTables(d *Dict) {
+	if d.tables == nil {
+		dec.tabDict = nil
+		return
+	}
+	s := &dec.simd
+	if dec.tabDict != d {
+		for k := range dictNumStreams {
+			if d.tables.have[k] {
+				s.tab[k] = d.tables.tab[k].t
+			}
+		}
+		s.tabDirty = 0
+		dec.tabDict = d
+		return
+	}
+	if s.tabDirty != 0 {
+		for k := range dictNumStreams {
+			if s.tabDirty&(1<<k) != 0 && d.tables.have[k] {
+				s.tab[k] = d.tables.tab[k].t
+			}
+		}
+		s.tabDirty = 0
+	}
+}
+
 // decodeDict decodes a SIMD block into dst[dictLen:], where dst[:dictLen]
-// contains the prefix dictionary. It adds the decoded bytes to h unless h is nil.
-func (s *simdDecoder) decodeDict(dst []byte, dictLen int, block []byte, h *xxh3.Hasher) bool {
+// contains the prefix dictionary. When tables is non-nil, s.tab must already
+// be seeded via prepareTables and s.have is restored from tables.have.
+// It adds the decoded bytes to h unless h is nil.
+func (s *simdDecoder) decodeDict(dst []byte, dictLen int, block []byte, h *xxh3.Hasher, tables *simdDictTables) bool {
 	limit := min(1024<<(block[0]&7), simdMaxChunk)
 	body := block[1:]
 	lz, n := rvarint(body)
@@ -140,6 +173,9 @@ func (s *simdDecoder) decodeDict(dst []byte, dictLen int, block []byte, h *xxh3.
 	lr, ok := s.literals(body[lz:len(body)-n], decodedSize)
 	if !ok {
 		return false
+	}
+	if tables != nil {
+		s.have = tables.have
 	}
 	st := [4]int{dictLen, 0, 1, 0}
 	if lz > 0 && !s.ops(dst, body, int(lz), limit, &st, &lr, h, dictLen) {

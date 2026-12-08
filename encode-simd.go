@@ -132,6 +132,8 @@ type simdEncoder struct {
 	out, litRecs, chunkRecs []byte
 	cur                     [simdLits + 1]simdTable
 	have                    [simdLits + 1]bool
+	dictTables              bool  // pre-trained dictionary tables are active
+	curDirty                uint8 // bitmask of cur[k] slots overwritten since last seed
 	tmp                     [2]simdTable
 	hist                    [256]uint64
 	sample                  [4096]byte
@@ -294,6 +296,7 @@ func (e *simdEncoder) reset(src []byte, deltaDiv, save int) {
 	e.acc, e.nacc, e.overlap, e.deltaShort, e.splitCost, e.chunkPos = 0, 0, false, false, 0, 0
 	e.src, e.tail, e.pos, e.rep, e.deltaDiv, e.limit = src, nil, 0, 1, deltaDiv, n-max(simdMinSaving, save)
 	e.have = [len(e.have)]bool{}
+	e.dictTables = false
 }
 
 // emitLiterals adds the literals after the last operation.
@@ -916,12 +919,18 @@ func (e *simdEncoder) put(recs []byte, k int, v []byte) []byte {
 		}
 	}
 	// As simdMinCoded, for blockBits. The escapes of a chunk can be more than a pivco block holds.
-	if len(v) > blockBits/7 && len(v) <= pivco.MaxBlockSize {
+	canNew := len(v) > blockBits/7 && len(v) <= pivco.MaxBlockSize
+	canCur := e.dictTables && e.have[k] && len(v) >= 24 && len(v) <= pivco.MaxBlockSize
+	if canNew || canCur {
 		e.histogram(v, syms)
+		curBits, curOK := 0, false
 		if e.have[k] {
-			try(&e.cur[k], 0)
+			curBits, curOK = e.cur[k].cost(&e.hist, syms)
+			if curOK && curBits+blockBits < bestBits {
+				best, bestBits = &e.cur[k], curBits+blockBits
+			}
 		}
-		if e.fastCode == 0 || best == nil {
+		if canNew && (e.fastCode == 0 || best == nil) {
 			// No prefix code codes v in fewer bits than its entropy, so new tables that can't win with that aren't built.
 			// The entropy is at most simdMaxEntropy per value, so it is only computed when it can stop a table.
 			low := e.tableBits() + blockBits
@@ -936,6 +945,12 @@ func (e *simdEncoder) put(recs []byte, k int, v []byte) []byte {
 				e.tmp[1].setClass(layout, &e.hist, syms)
 				try(&e.tmp[1], e.tableBits()+8*e.tmp[1].n)
 			}
+		}
+		// With pre-trained tables, Mode 1 (simdCurrent) has zero header and zero SetLengths cost.
+		// If neither the blockBits heuristic nor a new table beat stored, still allow e.cur[k]
+		// when its raw bit cost is below 8*limit; the exact BlockSize check below decides.
+		if best == nil && canCur && curOK && curBits < 8*limit {
+			best = &e.cur[k]
 		}
 	}
 	room := cap(e.out) - len(e.out)
@@ -964,6 +979,7 @@ func (e *simdEncoder) put(recs []byte, k int, v []byte) []byte {
 				if mode != simdCurrent {
 					recs = append(recs, best.b[:n]...)
 					e.cur[k], e.have[k] = *best, true
+					e.curDirty |= 1 << k
 				}
 				return recs
 			}

@@ -214,9 +214,10 @@ func simdHeader(src []byte) (size int, block []byte, err error) {
 }
 
 type simdDecoder struct {
-	pv   pivco.Decoder
-	tab  [simdLits + 1]pivco.Table
-	have [simdLits + 1]bool
+	pv       pivco.Decoder
+	tab      [simdLits + 1]pivco.Table
+	have     [simdLits + 1]bool
+	tabDirty uint8 // bitmask of tab[k] slots overwritten by setTable
 	// lits holds the literals decoded so far. Its capacity holds every literal of the block and simdPad.
 	// Stored literal blocks are not copied to it unless a chunk needs that (see chunkLits).
 	lits []byte
@@ -596,7 +597,11 @@ func (s *simdDecoder) setTable(k, mode int, b []byte) (int, bool) {
 		sum += int(x * 0x0101010101010101 >> 56)
 	}
 	// pivco accepts any length for a lone value.
-	if used == 1 && sum != 1 || s.tab[k].SetLengths(&lens) != nil {
+	if used == 1 && sum != 1 {
+		return 0, false
+	}
+	s.tabDirty |= 1 << k
+	if s.tab[k].SetLengths(&lens) != nil {
 		return 0, false
 	}
 	s.have[k] = true
