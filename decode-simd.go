@@ -311,7 +311,7 @@ func (s *simdDecoder) decode(dst, block []byte, h *xxh3.Hasher) bool {
 	// The first operation has literals, so offset 0 only occurs as a delta reference at position 0.
 	dst[0] = 0
 	st := [4]int{0, 0, 1, 0}
-	if lz > 0 && !s.ops(dst, body, int(lz), limit, &st, &lr, h) {
+	if lz > 0 && !s.ops(dst, body, int(lz), limit, &st, &lr, h, 0) {
 		return false
 	}
 	if len(lr.recs) > 0 && !s.fill(&lr, 0, math.MaxInt, len(dst)) {
@@ -406,12 +406,15 @@ func (s *simdDecoder) copyStored(a, b int) {
 }
 
 // ops runs the chunks of the LZ section body[:end], with the literal blocks of lr.
+// When dictLen > 0, dst[:dictLen] holds a prefix dictionary and the first operation
+// may start with a match into the dictionary without preceding literals.
 // It adds the output of each chunk to h unless h is nil.
-func (s *simdDecoder) ops(dst, body []byte, end, limit int, st *[4]int, lr *simdReader, h *xxh3.Hasher) bool {
+func (s *simdDecoder) ops(dst, body []byte, end, limit int, st *[4]int, lr *simdReader, h *xxh3.Hasher, dictLen int) bool {
 	t, n := rvarint(body[:end])
 	if n == 0 || t > uint64(end-n) {
 		return false
 	}
+	decodedSize := len(dst) - dictLen
 	r := simdReader{recs: body[end-n-int(t) : end-n], body: body, end: end - n - int(t)}
 	for i := 0; len(r.recs) > 0; i++ {
 		flags := r.recs[0]
@@ -426,7 +429,7 @@ func (s *simdDecoder) ops(dst, body []byte, end, limit int, st *[4]int, lr *simd
 		}
 		c.tok = tok[:nTok]
 		out, nLit, nOff, nEsc, ok := simdTokStats(c.tok)
-		if !ok || i == 0 && c.tok[0]&2 == 0 {
+		if !ok || dictLen == 0 && i == 0 && c.tok[0]&2 == 0 {
 			return false
 		}
 		if c.ll, c.nLL, _, ok = s.stream(&r, simdLL, nLit, nLit, s.ll[:]); !ok {
@@ -459,7 +462,7 @@ func (s *simdDecoder) ops(dst, body []byte, end, limit int, st *[4]int, lr *simd
 		r.pos += nb
 		// Each literal escape adds at most 255; the escapes of long matches can add far more.
 		need := sumLL + min(sumEsc, 255*nLLEsc)
-		if st[1]+need > len(s.lits) && !s.fill(lr, st[1], need, len(dst)) {
+		if st[1]+need > len(s.lits) && !s.fill(lr, st[1], need, decodedSize) {
 			return false
 		}
 		lits, at := s.chunkLits(st[1], st[1]+need)
@@ -492,6 +495,9 @@ func (s *simdDecoder) stream(r *simdReader, k, lo, hi int, buf []byte) (v []byte
 	r.pos += size
 	switch mode {
 	case simdStored:
+		if size == 0 {
+			return buf, 0, true, lo == 0
+		}
 		return data, size, true, size >= lo && size <= hi
 	case simdCurrent:
 		if !s.have[k] {
